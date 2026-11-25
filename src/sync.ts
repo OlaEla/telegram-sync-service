@@ -247,6 +247,15 @@ async function syncViaBotAPI(
 
         // 🚫 SKIP HASHTAG — пропускаем ВЕСЬ альбом
         const fullText = post.text || post.caption || '';
+        // исключаем пост состоящий только из стикера
+        if (post.sticker && !fullText.trim()) {
+          console.log(
+            `⏭️ Skipping sticker-only post (message_id=${post.message_id})`
+          );
+          maxUpdateId = Math.max(maxUpdateId, update_id);
+          continue;
+        }
+
         const hashtags = extractHashtags(fullText);
 
         const SKIP_HASHTAG = process.env.TELEGRAM_SKIP_HASHTAG;

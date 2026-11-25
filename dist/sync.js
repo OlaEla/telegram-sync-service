@@ -68,7 +68,7 @@ async function syncTelegramPosts() {
         }
     }
 }
-// ===== КОД syncViaBotAPI =====
+// ===== syncViaBotAPI =====
 async function syncViaBotAPI(connection, lastUpdateId = 0, limit = 100) {
     const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
     const CHAT_ID = process.env.TELEGRAM_CHAT_ID;
@@ -105,6 +105,16 @@ async function syncViaBotAPI(connection, lastUpdateId = 0, limit = 100) {
             .filter(({ post }) => {
             if (!post)
                 return false;
+            // 🚫 ПРОПУСКАЕМ ОПРОСЫ И ВИКТОРИНЫ
+            if (post.poll) {
+                console.log(`📊 Skipping poll (${post.poll.type}) message_id=${post.message_id}`);
+                return false;
+            }
+            // 🚫 ПРОПУСКАЕМ ЗАКРЕПЛЕНИЯ
+            if (post.pinned_message) {
+                console.log(`📌 Skipping pinned service message (message_id=${post.message_id})`);
+                return false;
+            }
             // только наш канал
             if (post.chat.id.toString() !== CHAT_ID.toString()) {
                 return false;
@@ -141,14 +151,43 @@ async function syncViaBotAPI(connection, lastUpdateId = 0, limit = 100) {
         const processedMediaGroups = new Set();
         for (const { update_id, post } of channelPosts) {
             try {
-                // ✅ media group (album) handling
+                // 🚫 SKIP HASHTAG — пропускаем ВЕСЬ альбом
+                const fullText = post.text || post.caption || '';
+                // исключаем пост состоящий только из стикера
+                if (post.sticker && !fullText.trim()) {
+                    console.log(`⏭️ Skipping sticker-only post (message_id=${post.message_id})`);
+                    maxUpdateId = Math.max(maxUpdateId, update_id);
+                    continue;
+                }
+                const hashtags = extractHashtags(fullText);
+                const SKIP_HASHTAG = process.env.TELEGRAM_SKIP_HASHTAG;
+                if (SKIP_HASHTAG && hashtags.includes(SKIP_HASHTAG.toLowerCase())) {
+                    if (post.media_group_id) {
+                        // ⛔ помечаем альбом как обработанный, чтобы ВСЕ его элементы были пропущены
+                        processedMediaGroups.add(post.media_group_id);
+                        console.log(`⏭️  Skipping media_group ${post.media_group_id} due to #${SKIP_HASHTAG}`);
+                    }
+                    else {
+                        console.log(`⏭️  Skipping post ${post.message_id} due to #${SKIP_HASHTAG}`);
+                    }
+                    continue;
+                }
+                // ✅ media group (album) handling — ONLY FIRST MESSAGE WITH TEXT
                 if (post.media_group_id) {
+                    // ⛔ если эту группу уже обработали — пропускаем
                     if (processedMediaGroups.has(post.media_group_id)) {
-                        console.log(`⏭️  Skipping album image ${post.message_id} (media_group_id=${post.media_group_id})`);
+                        console.log(`⏭️  Skipping media_group item ${post.message_id} (media_group_id=${post.media_group_id})`);
                         continue;
                     }
-                    // первое сообщение альбома
+                    // 🚫 первый элемент media_group ОБЯЗАН содержать текст
+                    const fullText = post.text || post.caption || '';
+                    if (!fullText.trim()) {
+                        console.log(`⛔ Skipping media_group item without text (message_id=${post.message_id})`);
+                        continue;
+                    }
+                    // ✅ помечаем группу как обработанную СРАЗУ
                     processedMediaGroups.add(post.media_group_id);
+                    console.log(`📦 Processing media_group ${post.media_group_id}, message_id=${post.message_id}`);
                 }
                 await savePost(connection, post, CHAT_ID, CHANNEL_NAME, CHANNEL_AVATAR, BOT_TOKEN);
                 syncedCount++;
@@ -170,13 +209,8 @@ async function syncViaBotAPI(connection, lastUpdateId = 0, limit = 100) {
         throw error;
     }
 }
-// ===== КОД savePost =====
+// ===== savePost =====
 async function savePost(connection, post, chatId, channelName, channelAvatar, botToken) {
-    // 🔴 Исключаем опросы
-    if (post.poll && post.poll.type === "quiz") {
-        console.log(`⏭️  Skipping quiz poll (message_id: ${post.message_id})`);
-        return;
-    }
     const postId = `tg_${chatId}_${post.message_id}`;
     const messageId = post.message_id;
     const fullText = post.text || post.caption || '';
@@ -191,17 +225,27 @@ async function savePost(connection, post, chatId, channelName, channelAvatar, bo
         console.log(`⏭️  Post ${post.message_id} skipped due to #${SKIP_HASHTAG}`);
         return;
     }
-    // Извлекаем медиа URL (fallback для Telegram CDN)
+    // ===== MEDIA SELECTION (ALBUM SAFE) =====
     let imageUrl = null;
     let videoUrl = null;
-    if (post.photo && post.photo.length > 0) {
+    // 🖼️ ПРИОРИТЕТ: если есть фото — это главный кейс
+    if (post.photo?.length) {
         const largestPhoto = post.photo[post.photo.length - 1];
         imageUrl = await getFileUrl(botToken, largestPhoto.file_id);
+        // ❌ важно: если есть фото, видео игнорируем полностью
+        videoUrl = null;
     }
-    if (post.video) {
+    // 🎬 если фото НЕТ, но есть видео — значит видео-пост
+    else if (post.video) {
         videoUrl = await getFileUrl(botToken, post.video.file_id);
+        // превью видео используем как image
+        if (post.video.thumbnail || post.video.thumb) {
+            const thumb = post.video.thumbnail || post.video.thumb;
+            imageUrl = await getFileUrl(botToken, thumb.file_id);
+        }
     }
-    if (post.document) {
+    // 📎 document fallback (одиночные посты)
+    else if (post.document) {
         if (post.document.mime_type?.startsWith('image')) {
             imageUrl = await getFileUrl(botToken, post.document.file_id);
         }
@@ -241,8 +285,9 @@ async function savePost(connection, post, chatId, channelName, channelAvatar, bo
         false // По умолчанию image_uploaded = false
     ]);
     console.log(`✅ Post ${messageId} saved to DB`);
-    // Скачиваем: Изображение ПРЕВЬЮ ВИДЕО (если есть видео)
-    if (post.video?.thumbnail || post.video?.thumb) {
+    // Скачиваем превью ТОЛЬКО если это видео-пост (без фото)
+    if (!post.photo?.length &&
+        (post.video?.thumbnail || post.video?.thumb)) {
         try {
             const thumbnail = post.video.thumbnail || post.video.thumb;
             console.log(`🎬 Downloading video thumbnail for post ${messageId}...`);
@@ -258,7 +303,7 @@ async function savePost(connection, post, chatId, channelName, channelAvatar, bo
             console.error(`❌ Error uploading video thumbnail:`, error);
         }
     }
-    // 2️⃣ Скачиваем и загружаем изображение на Beget (если есть)
+    // 2️⃣ Скачиваем и загружаем изображение (если есть)
     if (post.photo?.length) {
         try {
             const largestPhoto = post.photo[post.photo.length - 1];
@@ -292,7 +337,7 @@ async function savePost(connection, post, chatId, channelName, channelAvatar, bo
         }
     }
 }
-// ===== КОД parseTextToTitleAndParagraph =====
+// ===== parseTextToTitleAndParagraph =====
 function parseTextToTitleAndParagraph(text) {
     if (!text) {
         return { title: 'Untitled Post', paragraph: '' };
@@ -318,7 +363,7 @@ function parseTextToTitleAndParagraph(text) {
         paragraph: paragraph || text.substring(0, 200)
     };
 }
-// ===== КОД getFileUrl =====
+// ===== getFileUrl =====
 async function getFileUrl(botToken, fileId) {
     try {
         const response = await fetch(`https://api.telegram.org/bot${botToken}/getFile?file_id=${fileId}`);
@@ -334,12 +379,12 @@ async function getFileUrl(botToken, fileId) {
         return null;
     }
 }
-// ===== КОД extractHashtags =====
+// ===== extractHashtags =====
 function extractHashtags(text) {
     const matches = text.match(/#[\wа-яА-ЯёЁ]+/gu) || [];
     return [...new Set(matches.map(tag => tag.slice(1).toLowerCase()))];
 }
-// ===== КОД downloadTelegramImage =====
+// ===== downloadTelegramImage =====
 async function downloadTelegramImage(fileId, postId) {
     const sftp = new ssh2_sftp_client_1.default();
     const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
@@ -372,7 +417,7 @@ async function downloadTelegramImage(fileId, postId) {
         }
         const buffer = Buffer.from(await imageRes.arrayBuffer());
         console.log(`✅ Downloaded ${buffer.length} bytes`);
-        // 3️⃣ Подключиться к Beget SFTP
+        // 3️⃣ Подключиться к SFTP
         console.log(`🔌 Connecting to SFTP: ${SFTP_USER}@${SFTP_HOST}:${SFTP_PORT}...`);
         await sftp.connect({
             host: SFTP_HOST,
@@ -383,7 +428,7 @@ async function downloadTelegramImage(fileId, postId) {
             retries: 2,
         });
         console.log('✅ SFTP connected');
-        // 4️⃣ Создать директории YYYY/MM на Beget
+        // 4️⃣ Создать директории YYYY/MM 
         const now = new Date();
         const year = now.getFullYear().toString();
         const month = String(now.getMonth() + 1).padStart(2, '0');
@@ -399,7 +444,7 @@ async function downloadTelegramImage(fileId, postId) {
             }
             console.log('✅ Directory already exists');
         }
-        // 5️⃣ Сохранить файл на Beget
+        // 5️⃣ Сохранить файл
         const ext = path_1.default.extname(filePath) || '.jpg';
         const fileName = `post_${postId}${ext}`;
         const remoteFilePath = `${remoteDirPath}/${fileName}`;
